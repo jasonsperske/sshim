@@ -37,8 +37,8 @@ fn home() -> PathBuf {
         .expect("HOME environment variable is not set")
 }
 
-fn config_path() -> PathBuf {
-    home().join(".sshimrc")
+fn ssh_config_path() -> PathBuf {
+    home().join(".ssh").join("config")
 }
 
 fn history_path() -> PathBuf {
@@ -49,39 +49,116 @@ fn current_user() -> Option<String> {
     env::var("USER").ok().or_else(|| env::var("LOGNAME").ok())
 }
 
-fn parse_servers(content: &str, default_user: Option<&str>) -> Result<Vec<Server>, String> {
+/// One `Host` block from ssh_config while it is being accumulated.
+struct Block {
+    aliases: Vec<String>,
+    hostname: Option<String>,
+    user: Option<String>,
+}
+
+/// Split an ssh_config line into its lowercased keyword and the remaining
+/// argument string. ssh accepts `Keyword value`, `Keyword=value`, and
+/// `Keyword = value`; keywords are case-insensitive.
+fn split_keyword(line: &str) -> (String, &str) {
+    let end = line
+        .find(|c: char| c.is_whitespace() || c == '=')
+        .unwrap_or(line.len());
+    let keyword = line[..end].to_lowercase();
+    let rest = line[end..].trim_start();
+    let rest = rest.strip_prefix('=').map(str::trim_start).unwrap_or(rest);
+    (keyword, rest)
+}
+
+/// Strip a single pair of surrounding double quotes, if present.
+fn unquote(token: &str) -> &str {
+    token
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(token)
+}
+
+/// True for `Host` patterns we can't turn into a concrete connectable host:
+/// wildcards (`*`, `?`) and negations (`!host`).
+fn is_pattern(token: &str) -> bool {
+    token.starts_with('!') || token.contains('*') || token.contains('?')
+}
+
+/// Emit one Server per non-wildcard alias in the finished block.
+fn flush_block(block: Option<Block>, default_user: Option<&str>, out: &mut Vec<Server>) {
+    if let Some(b) = block {
+        for alias in b.aliases {
+            out.push(Server {
+                address: b.hostname.clone().unwrap_or_else(|| alias.clone()),
+                user: b.user.clone().or_else(|| default_user.map(String::from)),
+                name: alias,
+            });
+        }
+    }
+}
+
+/// Parse `~/.ssh/config`-style content into a list of connectable servers.
+///
+/// Each `Host` block contributes one entry per concrete (non-wildcard) alias.
+/// `HostName` becomes the displayed address (falling back to the alias itself)
+/// and `User` the displayed user (falling back to `default_user`). `Match`
+/// blocks and wildcard patterns like `Host *` are skipped, since they describe
+/// defaults rather than a single host you can pick.
+fn parse_servers(content: &str, default_user: Option<&str>) -> Vec<Server> {
     let mut servers = Vec::new();
-    for (i, raw) in content.lines().enumerate() {
+    let mut block: Option<Block> = None;
+
+    for raw in content.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut parts = line.split_whitespace();
-        let name = parts.next().unwrap().to_string();
-        let address = parts
-            .next()
-            .ok_or_else(|| format!("line {}: '{}' is missing an address", i + 1, name))?
-            .to_string();
-        let user = parts
-            .next()
-            .map(String::from)
-            .or_else(|| default_user.map(String::from));
-        if parts.next().is_some() {
-            return Err(format!(
-                "line {}: too many fields (expected: <name> <address> [user])",
-                i + 1
-            ));
+        let (keyword, rest) = split_keyword(line);
+        match keyword.as_str() {
+            "host" => {
+                flush_block(block.take(), default_user, &mut servers);
+                let aliases = rest
+                    .split_whitespace()
+                    .map(unquote)
+                    .filter(|t| !t.is_empty() && !is_pattern(t))
+                    .map(String::from)
+                    .collect();
+                block = Some(Block {
+                    aliases,
+                    hostname: None,
+                    user: None,
+                });
+            }
+            "match" => {
+                // Match blocks are conditional and we can't evaluate them, so
+                // stop attributing options to the previous Host block.
+                flush_block(block.take(), default_user, &mut servers);
+            }
+            "hostname" => {
+                if let Some(b) = block.as_mut() {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        b.hostname = Some(unquote(tok).to_string());
+                    }
+                }
+            }
+            "user" => {
+                if let Some(b) = block.as_mut() {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        b.user = Some(unquote(tok).to_string());
+                    }
+                }
+            }
+            _ => {}
         }
-        servers.push(Server { name, address, user });
     }
-    Ok(servers)
+    flush_block(block.take(), default_user, &mut servers);
+    servers
 }
 
 fn load_servers() -> Result<Vec<Server>, String> {
-    let path = config_path();
+    let path = ssh_config_path();
     let content = fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    parse_servers(&content, current_user().as_deref())
+    Ok(parse_servers(&content, current_user().as_deref()))
 }
 
 fn load_history() -> Vec<String> {
@@ -197,17 +274,17 @@ fn clear_ui(stdout: &mut io::Stdout, lines: u16) -> io::Result<()> {
     stdout.flush()
 }
 
-fn run() -> io::Result<Option<(String, String)>> {
+fn run() -> io::Result<Option<String>> {
     let servers = match load_servers() {
         Ok(s) if !s.is_empty() => s,
         Ok(_) => {
-            eprintln!("sshim: {} is empty", config_path().display());
-            eprintln!("help: add one server per line: <name> <address> [user]");
+            eprintln!("sshim: no hosts found in {}", ssh_config_path().display());
+            eprintln!("help: add `Host <alias>` blocks to your ssh config");
             std::process::exit(1);
         }
         Err(e) => {
             eprintln!("sshim: {}", e);
-            eprintln!("help: each line should be: <name> <address> [user]");
+            eprintln!("help: sshim reads host aliases from ~/.ssh/config");
             std::process::exit(1);
         }
     };
@@ -259,9 +336,8 @@ fn run() -> io::Result<Option<(String, String)>> {
                 (KeyCode::Enter, _) => {
                     if let Some(choice) = items.get(ui.selected) {
                         let name = choice.name.clone();
-                        let target = choice.target();
                         record_use(&name);
-                        break Ok(Some((name, target)));
+                        break Ok(Some(name));
                     }
                 }
                 (KeyCode::Up, _) => {
@@ -304,15 +380,22 @@ fn print_help() {
     println!("USAGE:");
     println!("  sshim");
     println!();
-    println!("CONFIG (~/.sshimrc):");
-    println!("  one server per line: <name> <address> [user]");
-    println!("  user defaults to $USER if omitted");
-    println!("  lines starting with '#' are comments");
+    println!("CONFIG (~/.ssh/config):");
+    println!("  reads standard ssh_config Host blocks");
+    println!("  the picker lists each Host alias (wildcards like `Host *` are skipped)");
+    println!("  HostName is shown as the address; User defaults to $USER");
     println!();
     println!("  example:");
-    println!("    prod-web  web1.example.com   deploy");
-    println!("    prod-db   10.0.1.5");
-    println!("    bastion   bastion.example.com ubuntu");
+    println!("    Host prod-web");
+    println!("        HostName web1.example.com");
+    println!("        User deploy");
+    println!();
+    println!("    Host bastion");
+    println!("        HostName bastion.example.com");
+    println!("        User ubuntu");
+    println!();
+    println!("  selecting a host execs `ssh <alias>`, so all of its");
+    println!("  ssh_config options (Port, IdentityFile, ProxyJump, ...) apply");
     println!();
     println!("HISTORY:");
     println!("  ~/.sshim_history  most-recent-first list of selected names");
@@ -343,9 +426,9 @@ fn main() {
     }
 
     match run() {
-        Ok(Some((name, target))) => {
+        Ok(Some(name)) => {
             println!("Connecting to {}...", name);
-            let err = Command::new("ssh").arg(&target).exec();
+            let err = Command::new("ssh").arg(&name).exec();
             eprintln!("sshim: failed to exec ssh: {}", err);
             std::process::exit(127);
         }
@@ -355,5 +438,100 @@ fn main() {
             eprintln!("sshim: {}", e);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(servers: &[Server]) -> Vec<&str> {
+        servers.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn parses_basic_block() {
+        let cfg = "\
+Host prod-web
+    HostName web1.example.com
+    User deploy
+";
+        let servers = parse_servers(cfg, Some("jason"));
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "prod-web");
+        assert_eq!(servers[0].address, "web1.example.com");
+        assert_eq!(servers[0].target(), "deploy@web1.example.com");
+    }
+
+    #[test]
+    fn user_defaults_when_absent() {
+        let cfg = "Host db\n    HostName 10.0.1.5\n";
+        let servers = parse_servers(cfg, Some("jason"));
+        assert_eq!(servers[0].target(), "jason@10.0.1.5");
+    }
+
+    #[test]
+    fn address_falls_back_to_alias_without_hostname() {
+        let cfg = "Host bastion\n    User ubuntu\n";
+        let servers = parse_servers(cfg, None);
+        assert_eq!(servers[0].address, "bastion");
+        assert_eq!(servers[0].target(), "ubuntu@bastion");
+    }
+
+    #[test]
+    fn skips_wildcard_and_negated_patterns() {
+        let cfg = "\
+Host *
+    User root
+Host real
+    HostName r.example.com
+Host !nope *.internal
+    User x
+";
+        let servers = parse_servers(cfg, None);
+        assert_eq!(names(&servers), vec!["real"]);
+    }
+
+    #[test]
+    fn expands_multiple_aliases_in_one_host_line() {
+        let cfg = "Host a b c\n    HostName shared.example.com\n";
+        let servers = parse_servers(cfg, None);
+        assert_eq!(names(&servers), vec!["a", "b", "c"]);
+        assert!(servers.iter().all(|s| s.address == "shared.example.com"));
+    }
+
+    #[test]
+    fn handles_equals_and_case_insensitive_keywords() {
+        let cfg = "host=foo\n  HOSTNAME = f.example.com\n  user=bob\n";
+        let servers = parse_servers(cfg, None);
+        assert_eq!(servers[0].name, "foo");
+        assert_eq!(servers[0].address, "f.example.com");
+        assert_eq!(servers[0].target(), "bob@f.example.com");
+    }
+
+    #[test]
+    fn match_block_stops_attribution() {
+        let cfg = "\
+Host keep
+    HostName k.example.com
+Match host *.example.com
+    User shouldnotattach
+";
+        let servers = parse_servers(cfg, None);
+        assert_eq!(names(&servers), vec!["keep"]);
+        assert_eq!(servers[0].user, None);
+    }
+
+    #[test]
+    fn ignores_comments_and_blank_lines() {
+        let cfg = "\
+# a comment
+Host web
+
+    HostName w.example.com
+";
+        let servers = parse_servers(cfg, None);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].address, "w.example.com");
     }
 }

@@ -1,9 +1,9 @@
 # SSHim — SSH Improved
 
-A tiny inline picker for `ssh`. You keep a list of servers in
-`~/.sshimrc`; running `sshim` shows a 10-line keyboard-selectable list
-right where your prompt was — no full-screen UI — and `Enter` hands
-the session straight to `ssh`.
+A tiny inline picker for `ssh`. It reads the host aliases you already
+keep in `~/.ssh/config`; running `sshim` shows a 10-line
+keyboard-selectable list right where your prompt was — no full-screen
+UI — and `Enter` hands the session straight to `ssh`.
 
 The list opens with your most recently used servers on top. Start
 typing to filter by name or address. Pick one, and `sshim` execs
@@ -31,23 +31,39 @@ If `~/.local/bin` isn't on your `PATH`, the installer will tell you.
 
 ## Configure
 
-Create `~/.sshimrc`. One server per line, whitespace-separated:
+There's nothing new to configure — `sshim` reads your existing
+`~/.ssh/config` using the standard ssh format:
 
 ```
-# <name>   <address>             [user]
-prod-web   web1.example.com      deploy
-prod-db    10.0.1.5
-bastion    bastion.example.com   ubuntu
-staging    staging.example.com
+Host prod-web
+    HostName web1.example.com
+    User deploy
+
+Host prod-db
+    HostName 10.0.1.5
+
+Host bastion
+    HostName bastion.example.com
+    User ubuntu
+    Port 2222
 ```
 
-- **name** — what you see in the picker; the canonical id used for history.
-- **address** — IP, DNS name, or an alias defined in `~/.ssh/config`.
-- **user** — optional. Defaults to `$USER` (then `$LOGNAME`). If neither
-  is set, no `user@` prefix is sent and `ssh` falls back to its own
-  defaults.
+- **alias** (`Host`) — what you see in the picker and the canonical id
+  used for history. Multiple aliases on one `Host` line each become a
+  separate entry.
+- **address** (`HostName`) — shown next to the alias. Falls back to the
+  alias itself when no `HostName` is given.
+- **user** (`User`) — shown next to the address. Falls back to `$USER`
+  (then `$LOGNAME`) for display only.
 
-Lines starting with `#` and blank lines are ignored.
+Selecting a host execs `ssh <alias>`, so the rest of that block's
+options — `Port`, `IdentityFile`, `ProxyJump`, and so on — are applied
+by `ssh` exactly as usual.
+
+Wildcard and negated patterns (`Host *`, `Host *.internal`,
+`Host !foo`) and `Match` blocks describe defaults rather than a single
+connectable host, so they're skipped in the picker. Lines starting with
+`#` and blank lines are ignored.
 
 ## Use
 
@@ -68,8 +84,8 @@ On selection, the picker UI clears, `Connecting to <name>...` prints
 on a fresh line, and the process is replaced by `ssh user@address`.
 
 History is kept in `~/.sshim_history` (most recent first, capped at 50
-entries). Stale entries (servers you've since removed from
-`~/.sshimrc`) are filtered out automatically.
+entries). Stale entries (aliases you've since removed from
+`~/.ssh/config`) are filtered out automatically.
 
 ## How it stays small
 
